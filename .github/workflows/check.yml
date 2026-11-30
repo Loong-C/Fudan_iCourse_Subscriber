@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       recovery_only:
-        description: "Run a login-only diagnostic on this branch"
+        description: "Run a login-only TOTP diagnostic on this branch"
         type: boolean
         default: false
 
@@ -29,16 +29,25 @@ jobs:
         env:
           StuId: ${{ secrets.STUID }}
           UISPsw: ${{ secrets.UISPSW }}
+          UIS_TOTP_SECRET: ${{ secrets.UIS_TOTP_SECRET }}
         run: |
           python -u - <<'PY'
           from contextlib import redirect_stdout, redirect_stderr
-          from os import devnull
+          from os import devnull, environ
           import requests
-          from src.api.webvpn import WebVPNSession
+          from src.api.webvpn import SecondFactorError, WebVPNSession, totp_code
           from src.runtime import config
 
           if not config.STUDENT_ID or not config.PASSWORD:
               raise SystemExit("Missing configured GitHub login secrets.")
+
+          config.TOTP_SECRET = environ.get("UIS_TOTP_SECRET", "").strip()
+          if not config.TOTP_SECRET:
+              raise SystemExit("Missing the UIS_TOTP_SECRET repository secret; no login attempted.")
+          try:
+              totp_code(config.TOTP_SECRET)
+          except SecondFactorError:
+              raise SystemExit("UIS_TOTP_SECRET is not in the expected format; no login attempted.") from None
 
           stage = "WebVPN login"
           try:
@@ -52,6 +61,10 @@ jobs:
                   response.raise_for_status()
                   if response.json().get("code") not in (0, 200):
                       raise RuntimeError("Session verification failed")
+          except SecondFactorError as exc:
+              reason = ("official UIS did not offer TOTP" if "does not offer TOTP" in str(exc)
+                        else "official UIS TOTP verification did not complete")
+              raise SystemExit(f"{stage}: {reason}.") from None
           except requests.exceptions.Timeout:
               raise SystemExit(f"{stage}: network timeout.") from None
           except requests.exceptions.HTTPError as exc:
